@@ -1,0 +1,69 @@
+# opengp_eval schema v1. Replace URLs and aliases with actual deployment values.
+version: 1
+experiment: qwen25-pilot
+reference: llama-cpp
+model:
+  gguf: ../opengp_dis_libp2p/models/qwen2.5-1.5b-instruct-q4_k_m.gguf
+  context_tokens: 4096
+  kv_dtype: fp16
+  thinking: false
+generation:
+  temperature: 0
+  top_p: 1.0
+  top_k: 1
+  min_p: 0.0
+  repeat_penalty: 1.0
+  seed: 42
+  max_tokens: 128
+  stream: false
+runner:
+  output_dir: runs
+  concurrency: 1
+  timeout_seconds: 180
+  max_attempts: 2
+  cache_policy: server_default
+suites:
+  - name: smoke
+    source: cases/smoke.jsonl
+    mode: generate
+    scorer: exact_trimmed
+backends:
+  - name: llama-cpp
+    adapter: llama_cpp
+    url: http://10.8.100.23:8080/v1/chat/completions
+    model_id: qwen25
+  - name: opengp-single-node
+    adapter: opengp
+    url: http://10.8.100.23:8081/v1/chat/completions
+    model_id: qwen25
+  - name: opengp-distributed
+    adapter: opengp
+    url: http://localhost:8082/v1/chat/completions
+    model_id: qwen2.5-1.5b-instruct-q4_k_m.gguf
+    evidence: runs/current-deployment.json
+    deployment: {stages: 2, lm_head: head, wire: fp32, final: fp32, codec: raw}
+  - name: opengp-wire16
+    adapter: opengp
+    url: http://localhost:8082/v1/chat/completions
+    model_id: qwen2.5-1.5b-instruct-q4_k_m.gguf
+    evidence: runs/current-deployment.json
+    deployment: {stages: 2, lm_head: head, wire: fp16, final: fp32, codec: raw}
+  - name: opengp-default16
+    adapter: opengp
+    url: http://localhost:8082/v1/chat/completions
+    model_id: qwen2.5-1.5b-instruct-q4_k_m.gguf
+    evidence: runs/current-deployment.json
+    deployment: {stages: 2, lm_head: head, wire: fp16, final: fp16, codec: raw}
+comparisons:
+  - [llama-cpp, opengp-single-node]
+  - [opengp-single-node, opengp-distributed]
+  - [opengp-distributed, opengp-wire16]
+  - [opengp-wire16, opengp-default16]
+  - [llama-cpp, opengp-distributed]
+  - [llama-cpp, opengp-default16]
+decision:
+  bootstrap_replicates: 10000
+  seed: 42
+  # Set before the confirmatory run. Null means descriptive results only.
+  max_accuracy_drop_pp: null
+  max_relative_ppl_increase: null

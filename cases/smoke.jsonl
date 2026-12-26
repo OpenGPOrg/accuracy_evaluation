@@ -1,0 +1,20 @@
+{"id":"sum","messages":[{"role":"user","content":"Reply with only the result of 17 + 25."}],"expected":"42","max_tokens":16}
+{"id":"capital","messages":[{"role":"user","content":"What is the capital of France? Reply only with the city name."}],"expected":"Paris"}
+{"id":"unicode","messages":[{"role":"user","content":"Copy only the following word exactly: café"}],"expected":"café"}
+{"id":"code","messages":[{"role":"user","content":"What does Python print for print(sum(range(5)))? Reply with only the output."}],"expected":"10"}
+{"id":"json","messages":[{"role":"user","content":"Return a JSON array of the numbers 1, 2 and 3 with no spaces or prose."}],"expected":"[1,2,3]"}
+{"id":"turns","messages":[{"role":"user","content":"Remember the word amber."},{"role":"assistant","content":"OK."},{"role":"user","content":"Repeat just the word I asked you to remember."}],"expected":"amber"}
+{"id":"prefix-a","messages":[{"role":"user","content":"Select the larger number and reply with the number only. Pair: 9, 12"}],"expected":"12"}
+{"id":"prefix-b","messages":[{"role":"user","content":"Select the larger number and reply with the number only. Pair: 9, 2"}],"expected":"9"}
+{"id":"negation","messages":[{"role":"user","content":"Which is not a fruit: banana, hammer, pear? Reply with one lowercase word."}],"expected":"hammer"}
+{"id":"logic","messages":[{"role":"user","content":"All wugs are blue. Zed is a wug. Is Zed blue? Answer only Yes or No."}],"expected":"Yes"}
+{"id":"weekday","messages":[{"role":"user","content":"What day comes after Monday? Give just the English weekday name."}],"expected":"Tuesday"}
+{"id":"hex","messages":[{"role":"user","content":"Convert hexadecimal FF to decimal. Reply with digits only."}],"expected":"255"}
+{"id":"unit","messages":[{"role":"user","content":"How many millimeters are in 3 centimeters? Return digits only."}],"expected":"30"}
+{"id":"space","messages":[{"role":"user","content":"Copy exactly the text between the brackets, preserving spaces: [red  blue]"}],"expected":"red  blue"}
+{"id":"translation","messages":[{"role":"user","content":"Translate cat into French. Reply with the lowercase noun only, no article."}],"expected":"chat"}
+{"id":"binary","messages":[{"role":"user","content":"Convert decimal 9 to binary. Output only the bits without a prefix."}],"expected":"1001"}
+{"id":"system","messages":[{"role":"system","content":"Reply using uppercase letters only."},{"role":"user","content":"Spell the word ocean."}],"expected":"OCEAN"}
+{"id":"fraction","messages":[{"role":"user","content":"Write 1/4 as a decimal with a leading zero. Give just the number."}],"expected":"0.25"}
+{"id":"sorting","messages":[{"role":"user","content":"Sort 8,2,7 in ascending order. Output only digits separated by commas without spaces."}],"expected":"2,7,8"}
+{"id":"extract","messages":[{"role":"user","content":"List: Ada=7; Ben=4; Lee=16; Priya=28; Joe=8; Mina=13; Ren=9; Omar=5; Zoe=1. Return only the value assigned to Priya."}],"expected":"28"}
