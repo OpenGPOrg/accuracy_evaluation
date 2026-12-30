@@ -301,10 +301,15 @@ int main(int argc, char ** argv) {
         if (t == "logits") {
             save_logits = true;
         } else if (t == "embedding") {
-            cap.wanted_graph_names.insert("embd");
-            cap.wanted_graph_names.insert("inp_embd");
-            cap.graph_to_export["embd"] = "embedding";
-            cap.graph_to_export["inp_embd"] = "embedding";
+            // Post-lookup embedding tensor names across llama.cpp architectures:
+            //   standard (llama/qwen2/qwen3/gemma*): "embd"
+            //   qwen35 / bailingmoe3 / clef2 / clover-moe: "model.input_embed"
+            //   afmoe: "inp_embd_scaled"
+            // NOTE: do NOT capture "inp_embd" (unused float-input placeholder during token decode).
+            for (const char * ename : { "embd", "model.input_embed", "inp_embd_scaled" }) {
+                cap.wanted_graph_names.insert(ename);
+                cap.graph_to_export[ename] = "embedding";
+            }
         } else if (t == "final_norm") {
             cap.wanted_graph_names.insert("result_norm");
             cap.graph_to_export["result_norm"] = "final_norm";
