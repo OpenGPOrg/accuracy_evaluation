@@ -34,10 +34,11 @@ std::string sha256_bytes(const uint8_t * data, size_t len);
 std::string sha256_string(const std::string & s);
 std::string sha256_file(const std::string & path);
 
-// Canonical vocabulary digest shared across llama_eval_exporter & OpenGP
+// Canonical vocabulary digest shared across llama_eval_exporter & OpenGP (v2: ordered pieces only,
+// ignoring engine-defaulted bos_id/eos_id).
 std::string compute_vocab_sha256(const std::vector<std::string> & id_to_piece,
-                                 int32_t                          bos_id,
-                                 int32_t                          eos_id);
+                                 int32_t                          bos_id = -1,
+                                 int32_t                          eos_id = -1);
 
 // -----------------------------------------------------------------------------
 // Zero-dependency NumPy .npz writer (ZIP_STORED + NPY v1.0, ZIP64-capable)
