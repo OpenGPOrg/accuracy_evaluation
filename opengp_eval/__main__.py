@@ -1,6 +1,7 @@
 import argparse
 from contextlib import closing
 import http.client
+import json
 from pathlib import Path
 import sqlite3
 import sys
@@ -14,31 +15,124 @@ from .runner import collect, connect
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="opengp-eval")
     sub = parser.add_subparsers(dest="command", required=True)
+
     wire = sub.add_parser("audit-wire", help="compare captured pre-codec and restored wire bytes")
     wire.add_argument("packets", type=Path)
+    wire.add_argument("--expected-packets", type=int, default=None)
+
     prep = sub.add_parser("prepare", help="freeze a YAML experiment and its cases")
     prep.add_argument("config", type=Path)
     prep.add_argument("--suite")
+
     for command in ("run", "resume", "status", "report"):
         p = sub.add_parser(command)
         p.add_argument("experiment", type=Path, help="run directory or name under ./runs")
         p.add_argument("--suite")
+        p.add_argument("--replicate", type=int, default=0, help="replicate ID for repeated-run baselines")
         if command in ("run", "resume"):
             p.add_argument("--backend", required=True)
             p.add_argument("--limit", type=int)
             p.add_argument("--retry-failed", action="store_true")
             p.add_argument("--traces", type=Path, help="import NPZ files instead of calling HTTP")
+            p.add_argument("--online-forced", action="store_true",
+                           help="collect forced_tokens suite online via OpenGP POST /eval/forced_tokens")
         if command == "report":
             p.add_argument("--partial", action="store_true")
+
+    tok = sub.add_parser("compare-tokenization", help="compare native rendered prompts & token IDs")
+    tok.add_argument("reference", type=Path)
+    tok.add_argument("candidate", type=Path)
+
+    mw = sub.add_parser("merge-wire", help="join distributed send/recv wire logs into packets.jsonl")
+    mw.add_argument("--wire-dirs", type=Path, nargs="+", required=True)
+    mw.add_argument("--out", type=Path, required=True)
+
+    mt = sub.add_parser("merge-traces", help="merge distributed worker stage NPZ shards into a head NPZ")
+    mt.add_argument("--head", type=Path, required=True)
+    mt.add_argument("--workers", type=Path, nargs="+", required=True)
+    mt.add_argument("--out", type=Path, required=True)
+
+    dl = sub.add_parser("download-dataset", help="download a standard corpus once into datasets/")
+    dl.add_argument("dataset", help="dataset name (e.g. wikitext2-test, wikitext2-valid)")
+    dl.add_argument("--dest", type=Path, default=Path("datasets"))
+
+    pc = sub.add_parser("prepare-corpus", help="tokenize a corpus once and freeze forced_tokens JSONL")
+    pc.add_argument("text", type=Path)
+    pc.add_argument("--out", type=Path, required=True)
+    pc.add_argument("--exporter", type=Path, required=True, help="path to llama_eval_exporter")
+    pc.add_argument("--model", type=Path, required=True, help="path to GGUF model")
+    pc.add_argument("--ctx-size", type=int, default=512)
+    pc.add_argument("--stride", type=int, default=256)
+    pc.add_argument("--no-bos", action="store_true")
+    pc.add_argument("--max-docs", type=int, default=None)
+    pc.add_argument("--max-windows", type=int, default=None)
+    pc.add_argument("--concat-stream", action="store_true")
+
+    vp = sub.add_parser("validate-ppl", help="run unmodified llama-perplexity as independent PPL check")
+    vp.add_argument("--llama-ppl", type=Path, required=True)
+    vp.add_argument("--model", type=Path, required=True)
+    vp.add_argument("--text", type=Path, required=True)
+    vp.add_argument("--ctx-size", type=int, default=512)
+    vp.add_argument("--chunks", type=int, default=None)
+    vp.add_argument("--n-gpu-layers", type=int, default=99)
+
+    en = sub.add_parser("estimate-n", help="estimate required sample size for paired non-inferiority")
+    en.add_argument("--discordance", type=float, required=True, help="pilot discordant rate in [0, 1]")
+    en.add_argument("--margin", type=float, required=True, help="allowed accuracy drop in percentage points")
+    en.add_argument("--power", type=float, default=0.80)
+    en.add_argument("--alpha", type=float, default=0.05)
+
     args = parser.parse_args(argv)
     try:
         if args.command == "audit-wire":
             from .wire import audit
-            audit(args.packets)
+            audit(args.packets, expected_packets=args.expected_packets)
             return 0
         if args.command == "prepare":
             print(prepare(args.config, args.suite))
             return 0
+        if args.command == "compare-tokenization":
+            from .numerical import compare_tokenization
+            res = compare_tokenization(args.reference, args.candidate)
+            print(json.dumps(res, indent=2))
+            require(res["vocab_sha256_match"] and res["token_agreement"] == 1.0,
+                    f"Tokenization mismatch ({res['exact_matches']}/{res['compared']} matched)")
+            return 0
+        if args.command == "merge-wire":
+            from .numerical import merge_wire_logs
+            print(json.dumps(merge_wire_logs(args.wire_dirs, args.out), indent=2))
+            return 0
+        if args.command == "merge-traces":
+            from .numerical import merge_stage_npz_shards
+            print(merge_stage_npz_shards(args.head, args.workers, args.out))
+            return 0
+        if args.command == "download-dataset":
+            from .perplexity import download_dataset
+            print(download_dataset(args.dataset, args.dest))
+            return 0
+        if args.command == "prepare-corpus":
+            from .perplexity import prepare_corpus
+            res = prepare_corpus(
+                args.text, args.out, args.exporter, args.model,
+                context_tokens=args.ctx_size, stride=args.stride,
+                add_bos=not args.no_bos, max_docs=args.max_docs,
+                max_windows=args.max_windows, concat_stream=args.concat_stream,
+            )
+            print(json.dumps(res, indent=2))
+            return 0
+        if args.command == "validate-ppl":
+            from .perplexity import run_llama_perplexity_reference
+            res = run_llama_perplexity_reference(
+                args.llama_ppl, args.model, args.text,
+                ctx_size=args.ctx_size, chunks=args.chunks, n_gpu_layers=args.n_gpu_layers,
+            )
+            print(json.dumps(res, indent=2))
+            return 0
+        if args.command == "estimate-n":
+            from .statistics import estimate_sample_size
+            print(json.dumps(estimate_sample_size(args.discordance, args.margin, args.power, args.alpha), indent=2))
+            return 0
+
         root = args.experiment
         if not (root / "manifest.json").is_file():
             root = Path("runs") / root
@@ -49,7 +143,7 @@ def main(argv=None):
         with closing(connect(root)) as db:
             if args.command in ("run", "resume"):
                 require(args.limit is None or args.limit > 0, "Limit must be positive")
-                collect(db, cfg, cases, args)
+                collect(db, cfg, cases, args, root=root)
             else:
                 from .report import report
                 report(root, db, cfg, cases, args)
