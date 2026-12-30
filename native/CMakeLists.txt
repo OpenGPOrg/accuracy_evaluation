@@ -94,11 +94,14 @@ if (BUILD_OPENGP_EXPORTER)
                     target_link_libraries(opengp_eval_exporter PRIVATE "${CMAKE_MATCH_1}")
                 endif()
             endif()
-            if (OGP_CACHE MATCHES "OPENGP_CUDA:BOOL=ON")
-                find_package(CUDAToolkit QUIET)
-                if (CUDAToolkit_FOUND)
-                    target_link_libraries(opengp_eval_exporter PRIVATE CUDA::cudart CUDA::cublas)
-                endif()
+            if (OGP_CACHE MATCHES "OPENGP_CUDA:BOOL=ON" OR EXISTS "${OPENGP_BUILD_DIR}/vendor/ggml/libggml-cuda.a")
+                find_package(CUDAToolkit REQUIRED)
+                target_link_libraries(opengp_eval_exporter PRIVATE
+                    CUDA::cudart
+                    CUDA::cublas
+                    CUDA::cublasLt
+                    CUDA::cuda_driver
+                )
             endif()
         endif()
 
