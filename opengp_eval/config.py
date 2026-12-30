@@ -75,7 +75,7 @@ def parse(text, scorer):
 
 def validate_case(case, suite, model):
     if suite["mode"] == "generate":
-        fields(case, "id messages expected", "max_tokens")
+        fields(case, "id messages expected", "max_tokens stratum doc_id")
         require(isinstance(case["expected"], str), "Expected answer must be a string")
         require(parse(case["expected"], suite["scorer"]) is not None, "Invalid expected answer")
         msgs = case["messages"]
@@ -88,13 +88,19 @@ def validate_case(case, suite, model):
             positive(case["max_tokens"])
             require(case["max_tokens"] < model["context_tokens"], "Generation exceeds context")
     else:
-        fields(case, "id ids positions vocab_sha256")
+        fields(case, "id ids positions vocab_sha256", "doc_id stratum execution_mode prefill_len")
         ids, pos = case["ids"], case["positions"]
         require(isinstance(ids, list) and 2 <= len(ids) <= model["context_tokens"]
                 and all(type(i) is int and i >= 0 for i in ids), "Invalid token IDs")
         require(isinstance(pos, list) and pos and all(type(i) is int and 0 <= i < len(ids)-1
                 for i in pos) and sorted(set(pos)) == pos, "Invalid prediction positions")
         require(re.fullmatch("[0-9a-f]{64}", case["vocab_sha256"]), "Bad vocabulary hash")
+        if "execution_mode" in case:
+            require(case["execution_mode"] in ("prefill_batch", "prefill_then_decode"),
+                    "Invalid execution_mode")
+        if "prefill_len" in case:
+            positive(case["prefill_len"])
+            require(case["prefill_len"] <= len(ids), "prefill_len exceeds sequence length")
     return name(case["id"])
 
 
@@ -103,7 +109,7 @@ def prepare(path, selected=None):
     cfg = yaml.load(path.read_text(), Loader=Loader)
     fields(cfg, "version experiment reference model generation runner suites backends",
            "comparisons decision")
-    require(type(cfg["version"]) is int and cfg["version"] == 1, "Unsupported schema")
+    require(type(cfg["version"]) is int and cfg["version"] in (1, 2), "Unsupported schema")
     name(cfg["experiment"])
     model, gen, run = (cfg[k] for k in ("model", "generation", "runner"))
     fields(model, "context_tokens kv_dtype thinking", "gguf gguf_sha256")
@@ -127,22 +133,26 @@ def prepare(path, selected=None):
     if "stop" in gen:
         require(isinstance(gen["stop"], list) and all(isinstance(s, str) and s for s in gen["stop"]),
                 "stop must be a list of strings")
-    fields(run, "output_dir concurrency timeout_seconds max_attempts cache_policy")
-    require(run["concurrency"] == 1 and run["cache_policy"] == "server_default",
-            "Only sequential collection with server_default cache is supported")
+    fields(run, "output_dir concurrency timeout_seconds max_attempts cache_policy",
+           "artifact_storage")
+    require(run["concurrency"] == 1 and run["cache_policy"] in ("server_default", "cold"),
+            "Only sequential collection with server_default or cold cache is supported")
+    if "artifact_storage" in run:
+        require(run["artifact_storage"] in ("sqlite", "external"), "Invalid artifact_storage")
     positive(run["timeout_seconds"])
     positive(run["max_attempts"])
     backends = names(cfg["backends"])
     require(cfg["reference"] in backends, "Unknown reference")
     for b in cfg["backends"]:
-        fields(b, "name adapter url model_id", "deployment evidence api_key_env health_path models_path")
+        fields(b, "name adapter url model_id",
+               "deployment evidence api_key_env health_path models_path manifest_path reset_path forced_tokens_path")
         u = urlsplit(b["url"])
         require(u.port != 0, "Invalid port")
         require(u.scheme in ("http", "https") and u.hostname and not u.username and
                 not u.password and not u.query and not u.fragment and u.path and
                 b["adapter"] in ("opengp", "llama_cpp") and isinstance(b["model_id"], str)
                 and b["model_id"], "Invalid backend or URL")
-        for k in ("health_path", "models_path"):
+        for k in ("health_path", "models_path", "manifest_path", "reset_path", "forced_tokens_path"):
             if k in b:
                 require(b[k].startswith("/") and not b[k].startswith("//"), "Use absolute paths")
         if "deployment" in b:
@@ -150,8 +160,8 @@ def prepare(path, selected=None):
             fields(d, "stages lm_head wire final codec")
             positive(d["stages"])
             require(d["stages"] >= 2 and d["lm_head"] in ("head", "tail") and
-                    d["wire"] in ("fp32", "fp16", "q8_0") and d["final"] in ("fp32", "fp16")
-                    and name(d["codec"]), "Invalid deployment")
+                    d["wire"] in ("fp32", "fp16", "q8_0", "int8", "int4", "adaptive") and
+                    d["final"] in ("fp32", "fp16") and name(d["codec"]), "Invalid deployment")
         if "evidence" in b:
             b["evidence"] = str((root / b["evidence"]).resolve())
     require(len(backends) >= 2, "Configure the reference and at least one candidate")
@@ -164,13 +174,19 @@ def prepare(path, selected=None):
         if n != cfg["reference"] and [cfg["reference"], n] not in pairs:
             pairs.append([cfg["reference"], n])
     decision = cfg.setdefault("decision", {})
-    fields(decision, "", "bootstrap_replicates seed max_accuracy_drop_pp max_relative_ppl_increase")
+    fields(decision, "",
+           "bootstrap_replicates seed max_accuracy_drop_pp max_relative_ppl_increase "
+           "max_logit_kl max_rel_l2 min_cosine min_samples require_evidence")
     positive(decision.setdefault("bootstrap_replicates", 10000))
     positive(decision.setdefault("seed", 42))
-    for k in ("max_accuracy_drop_pp", "max_relative_ppl_increase"):
+    for k in ("max_accuracy_drop_pp", "max_relative_ppl_increase", "max_logit_kl", "max_rel_l2", "min_cosine"):
         v = decision.get(k)
         require(v is None or (type(v) in (int, float) and math.isfinite(v) and v >= 0),
                 f"Invalid {k}")
+    if "min_samples" in decision and decision["min_samples"] is not None:
+        positive(decision["min_samples"])
+    if "require_evidence" in decision:
+        require(type(decision["require_evidence"]) is bool, "require_evidence must be boolean")
     suites = names(cfg["suites"])
     require(not selected or selected in suites, "Unknown suite")
     cases = []

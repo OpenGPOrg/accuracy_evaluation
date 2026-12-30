@@ -1,4 +1,4 @@
-"""Sequential collector. SQLite commits are per attempt, including trace blobs."""
+"""Sequential collector. SQLite commits are per attempt, with optional external NPZ storage & replicates."""
 import fcntl
 import hashlib
 from http.client import HTTPConnection, HTTPSConnection
@@ -11,6 +11,12 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .config import digest, encode, require
+from .reproducibility import (
+    capture_controller_env,
+    verify_runtime_manifest,
+    verify_trace_provenance,
+    write_atomic_bytes,
+)
 from .trace import arrays
 
 
@@ -30,19 +36,36 @@ def connect(dest):
     db.executescript("""
         CREATE TABLE IF NOT EXISTS sessions(
             id INTEGER PRIMARY KEY, backend TEXT, started TEXT DEFAULT CURRENT_TIMESTAMP,
-            metadata TEXT, identity TEXT);
+            metadata TEXT, identity TEXT, replicate INTEGER DEFAULT 0);
         CREATE TABLE IF NOT EXISTS attempts(
             id INTEGER PRIMARY KEY, session INTEGER, backend TEXT, suite TEXT, item TEXT,
             started TEXT DEFAULT CURRENT_TIMESTAMP, request TEXT, state TEXT, elapsed REAL,
-            response BLOB, checksum TEXT, error TEXT);
-        CREATE UNIQUE INDEX IF NOT EXISTS accepted ON attempts(backend,suite,item)
-            WHERE state='ok';
+            response BLOB, checksum TEXT, error TEXT, replicate INTEGER DEFAULT 0,
+            artifact_path TEXT);
         CREATE INDEX IF NOT EXISTS history ON attempts(backend,suite,item,id);
     """)
+    # Safe schema migration for pre-v2 SQLite databases
+    for table, col, decl in (
+        ("sessions", "replicate", "INTEGER DEFAULT 0"),
+        ("attempts", "replicate", "INTEGER DEFAULT 0"),
+        ("attempts", "artifact_path", "TEXT"),
+    ):
+        cols = {r["name"] for r in db.execute(f"PRAGMA table_info({table})")}
+        if col not in cols:
+            db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+    # Ensure unique accepted index supports replicates cleanly
+    idx_sql = db.execute("SELECT sql FROM sqlite_master WHERE type='index' AND name='accepted'").fetchone()
+    if idx_sql and "replicate" not in (idx_sql[0] or ""):
+        db.execute("DROP INDEX accepted")
+    db.execute("""
+        CREATE UNIQUE INDEX IF NOT EXISTS accepted ON attempts(backend,replicate,suite,item)
+        WHERE state='ok'
+    """)
+    db.commit()
     return db
 
 
-def http(b, path, timeout, payload=None):
+def http(b, path, timeout, payload=None, method=None):
     url = urlsplit(b["url"])
     client = HTTPSConnection if url.scheme == "https" else HTTPConnection
     conn = client(url.hostname, url.port, timeout=timeout)
@@ -51,26 +74,28 @@ def http(b, path, timeout, payload=None):
         token = os.getenv(b["api_key_env"])
         require(token, f"Missing environment variable {b['api_key_env']}")
         headers["Authorization"] = "Bearer " + token
+    req_method = method or ("POST" if payload is not None else "GET")
     try:
-        conn.request("POST" if payload else "GET", path,
-                     encode(payload).encode() if payload else None, headers)
+        conn.request(req_method, path,
+                     encode(payload).encode() if payload is not None else None, headers)
         response = conn.getresponse()
         return response.status, response.read()
     finally:
         conn.close()
 
 
-def preflight(cfg, b, online):
-    metadata = {}
+def preflight(cfg, b, online, traces_dir=None):
+    metadata = {"controller_env": capture_controller_env()}
     if "evidence" in b:
         e = json.loads(Path(b["evidence"]).read_text())
         require(e["gguf_sha256"] == cfg["model"]["gguf_sha256"] and e["build"]
                 and e.get("deployment") == b.get("deployment"), "Deployment evidence mismatch")
         metadata["evidence"] = e
+    if traces_dir is not None:
+        tm = verify_trace_provenance(traces_dir, cfg, b)
+        if tm is not None:
+            metadata["trace_manifest"] = tm
     if online:
-        if "deployment" in b and not b.get("evidence"):
-            require(sum(peer["url"] == b["url"] for peer in cfg["backends"]) == 1,
-                    "Shared distributed URL requires deployment evidence")
         for key, path in (("health", "/health"), ("models", "/v1/models")):
             status, body = http(b, b.get(key + "_path", path), cfg["runner"]["timeout_seconds"])
             require(status == 200, f"{key} probe returned HTTP {status}")
@@ -84,6 +109,21 @@ def preflight(cfg, b, online):
                     "Unexpected OpenGP model or execution mode")
             ctx = h.get("effective_ctx", h.get("ctx_size"))
             require(ctx == cfg["model"]["context_tokens"], f"OpenGP context mismatch ({ctx})")
+            # Automatically probe GET /eval/manifest when available on OpenGP v2 servers
+            try:
+                m_status, m_body = http(b, b.get("manifest_path", "/eval/manifest"),
+                                        cfg["runner"]["timeout_seconds"])
+                if m_status == 200:
+                    manifest = json.loads(m_body)
+                    verify_runtime_manifest(cfg, b, manifest)
+                    metadata["runtime_manifest"] = manifest
+            except (OSError, ValueError, KeyError, AssertionError) as exc:
+                # Only raise on actual manifest mismatch; ignore 404 on legacy servers
+                if "mismatch" in str(exc).lower() or "invalid runtime manifest" in str(exc).lower():
+                    raise
+        if "deployment" in b and not b.get("evidence") and "runtime_manifest" not in metadata:
+            require(sum(peer["url"] == b["url"] for peer in cfg["backends"]) == 1,
+                    "Shared distributed URL requires deployment evidence or /eval/manifest")
     return metadata
 
 
@@ -93,70 +133,145 @@ def request(cfg, b, case):
                 max_tokens=case.get("max_tokens", gen["max_tokens"]))
     if b["adapter"] == "llama_cpp":
         data["chat_template_kwargs"] = {"enable_thinking": cfg["model"]["thinking"]}
+        if cfg["runner"].get("cache_policy") == "cold":
+            data["cache_prompt"] = False
     else:
         data["enable_thinking"] = cfg["model"]["thinking"]
     return data
 
 
-def verify(row):
+def read_response_bytes(row, root: Path | None = None) -> bytes:
+    """Load response bytes from inline SQLite BLOB or external checksummed artifact file."""
+    art_path = row["artifact_path"] if "artifact_path" in row.keys() else None
+    if art_path:
+        p = Path(art_path)
+        if not p.is_absolute() and root is not None:
+            p = root / p
+        return p.read_bytes()
+    return row["response"]
+
+
+def verify(row, root: Path | None = None):
     if row["state"] == "ok":
-        require(hashlib.sha256(row["response"]).hexdigest() == row["checksum"],
+        raw = read_response_bytes(row, root)
+        require(hashlib.sha256(raw).hexdigest() == row["checksum"],
                 f"Corrupt response for {row['backend']}/{row['item']}")
 
 
-def collect(db, cfg, cases, args):
+def _reset_backend_if_cold(cfg, b):
+    if cfg["runner"].get("cache_policy") != "cold":
+        return
+    if b["adapter"] == "opengp":
+        status, body = http(b, b.get("reset_path", "/eval/reset"),
+                            cfg["runner"]["timeout_seconds"], payload={}, method="POST")
+        require(status == 200, f"Cold cache reset failed: HTTP {status} {body.decode(errors='replace')}")
+
+
+def collect(db, cfg, cases, args, root: Path | None = None):
     b = next((b for b in cfg["backends"] if b["name"] == args.backend), None)
     require(b, "Unknown backend")
+    replicate = getattr(args, "replicate", 0)
+    require(type(replicate) is int and replicate >= 0, "Replicate must be a non-negative integer")
     suites = {s["name"]: s for s in cfg["suites"]}
-    mode = "forced_tokens" if args.traces else "generate"
+    online_forced = bool(getattr(args, "online_forced", False))
+    if args.traces or online_forced:
+        mode = "forced_tokens"
+    else:
+        mode = "generate"
     todo = [c for c in cases if suites[c["suite"]]["mode"] == mode]
-    require(todo, "No matching cases. Use --traces DIR for forced_tokens suites.")
+    require(todo, "No matching cases. Use --traces DIR (or --online-forced for OpenGP) for forced_tokens suites.")
+    use_external = (cfg["runner"].get("artifact_storage", "sqlite") == "external") and (root is not None)
+
     with lock():
         with db:
             db.execute("UPDATE attempts SET state='interrupted' WHERE state='running'")
         pending = []
         for case in todo:
-            key = (args.backend, case["suite"], case["id"])
+            key = (args.backend, replicate, case["suite"], case["id"])
             latest = db.execute(
-                "SELECT * FROM attempts WHERE backend=? AND suite=? AND item=? ORDER BY id DESC LIMIT 1",
+                "SELECT * FROM attempts WHERE backend=? AND replicate=? AND suite=? AND item=? ORDER BY id DESC LIMIT 1",
                 key).fetchone()
             if latest:
-                verify(latest)
+                verify(latest, root)
                 if latest["state"] == "ok":
                     continue
                 require(args.retry_failed, f"{key} needs --retry-failed after verifying idle/reset")
                 failures = db.execute(
-                    "SELECT count(*) FROM attempts WHERE backend=? AND suite=? AND item=? AND state='failed'",
+                    "SELECT count(*) FROM attempts WHERE backend=? AND replicate=? AND suite=? AND item=? AND state='failed'",
                     key).fetchone()[0]
                 require(failures < cfg["runner"]["max_attempts"], f"Attempt limit reached for {key}")
             pending.append(case)
         if not pending:
             print("All selected cases already collected")
             return
-        metadata = preflight(cfg, b, not args.traces)
-        identity = digest([b, metadata.get("evidence")])
+        is_online = (not args.traces) or online_forced
+        metadata = preflight(cfg, b, is_online, traces_dir=args.traces)
+        rm = metadata.get("runtime_manifest")
+        pin_obj = {
+            "backend": b,
+            "evidence": metadata.get("evidence"),
+            "runtime_manifest": (
+                {k: rm[k] for k in ("engine_commit", "gguf_sha256", "vocab_sha256", "deployment", "inference")
+                 if k in rm} if rm else None
+            ),
+            "trace_manifest": metadata.get("trace_manifest"),
+        }
+        identity = digest(pin_obj)
         with db:
-            prev = db.execute("SELECT identity FROM sessions WHERE backend=?", (args.backend,)).fetchone()
-            require(not prev or prev[0] == identity, "Backend evidence changed since previous session")
-            session = db.execute("INSERT INTO sessions(backend,metadata,identity) VALUES(?,?,?)",
-                                 (args.backend, encode(metadata), identity)).lastrowid
-        if not b.get("evidence"):
+            prev = db.execute(
+                "SELECT identity FROM sessions WHERE backend=? AND replicate=?",
+                (args.backend, replicate)).fetchone()
+            require(not prev or prev[0] == identity, "Backend evidence or runtime manifest changed since previous session")
+            session = db.execute(
+                "INSERT INTO sessions(backend,metadata,identity,replicate) VALUES(?,?,?,?)",
+                (args.backend, encode(metadata), identity, replicate)).lastrowid
+        if not b.get("evidence") and "runtime_manifest" not in metadata and "trace_manifest" not in metadata:
             print("Warning: runtime GGUF and deployment settings are unverified.")
+
         for case in pending[:args.limit]:
+            suite_cfg = suites[case["suite"]]
             key = (args.backend, case["suite"], case["id"])
-            payload = ({"ids": case["ids"], "positions": case["positions"]} if args.traces
-                       else request(cfg, b, case))
+            if args.traces:
+                payload = {"ids": case["ids"], "positions": case["positions"]}
+            elif online_forced:
+                out_dir = (root / "artifacts" / args.backend / f"r{replicate}") if root else Path("traces") / args.backend
+                payload = {
+                    "suite": case["suite"],
+                    "case_id": case["id"],
+                    "ids": case["ids"],
+                    "positions": case["positions"],
+                    "vocab_sha256": case["vocab_sha256"],
+                    "tensors": suite_cfg.get("tensors", []),
+                    "trace_dir": str(out_dir.resolve()),
+                    "execution_mode": case.get("execution_mode", "prefill_batch"),
+                }
+                if "prefill_len" in case:
+                    payload["prefill_len"] = case["prefill_len"]
+            else:
+                payload = request(cfg, b, case)
+
             with db:
-                attempt = db.execute("""INSERT INTO attempts(session,backend,suite,item,request,state)
-                                        VALUES(?,?,?,?,?,'running')""",
-                                     (session, *key, encode(payload))).lastrowid
+                attempt = db.execute(
+                    """INSERT INTO attempts(session,backend,replicate,suite,item,request,state)
+                       VALUES(?,?,?,?,?,?,'running')""",
+                    (session, args.backend, replicate, case["suite"], case["id"], encode(payload))).lastrowid
             start = time.monotonic()
             raw = b""
+            art_rel = None
             try:
                 if args.traces:
                     raw = (args.traces / key[1] / (key[2] + ".npz")).read_bytes()
-                    arrays(raw, case, suites[key[1]])
+                    arrays(raw, case, suite_cfg)
+                elif online_forced:
+                    status, resp_raw = http(b, b.get("forced_tokens_path", "/eval/forced_tokens"),
+                                            cfg["runner"]["timeout_seconds"], payload)
+                    require(status == 200, f"HTTP {status}: {resp_raw.decode(errors='replace')}")
+                    res = json.loads(resp_raw)
+                    require(res.get("ok") and res.get("trace_path"), "Missing trace_path in /eval/forced_tokens response")
+                    raw = Path(res["trace_path"]).read_bytes()
+                    arrays(raw, case, suite_cfg)
                 else:
+                    _reset_backend_if_cold(cfg, b)
                     status, raw = http(b, urlsplit(b["url"]).path,
                                        cfg["runner"]["timeout_seconds"], payload)
                     require(status == 200, f"HTTP {status}")
@@ -169,10 +284,18 @@ def collect(db, cfg, cases, args):
                 state = "interrupted" if isinstance(exc, KeyboardInterrupt) else "failed"
                 error = f"{type(exc).__name__}: {exc}"
             elapsed = time.monotonic() - start
+            checksum = hashlib.sha256(raw).hexdigest()
+            stored_blob = raw
+            if state == "ok" and use_external and mode == "forced_tokens":
+                ext = f"artifacts/{args.backend}/r{replicate}/{case['suite']}/{case['id']}.npz"
+                write_atomic_bytes(root / ext, raw)
+                art_rel = ext
+                stored_blob = b""
             with db:
-                db.execute("""UPDATE attempts SET state=?,elapsed=?,response=?,checksum=?,error=?
-                              WHERE id=?""", (state, elapsed, raw, hashlib.sha256(raw).hexdigest(),
-                                              error, attempt))
-            print(*key, state, f"{elapsed:.2f}s", flush=True)
+                db.execute(
+                    """UPDATE attempts SET state=?,elapsed=?,response=?,checksum=?,error=?,artifact_path=?
+                       WHERE id=?""",
+                    (state, elapsed, stored_blob, checksum, error, art_rel, attempt))
+            print(*key, f"r{replicate}", state, f"{elapsed:.2f}s", flush=True)
             if state != "ok":
                 raise ValueError(f"{error}. Check server state before resuming with --retry-failed")
