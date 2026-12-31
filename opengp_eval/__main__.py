@@ -38,6 +38,9 @@ def main(argv=None):
                            help="collect forced_tokens suite online via OpenGP POST /eval/forced_tokens")
         if command == "report":
             p.add_argument("--partial", action="store_true")
+            p.add_argument("--plots", action="store_true", help="generate matplotlib plots into reports/.../plots/")
+            p.add_argument("--replay-json", type=Path, default=None, help="optional replay-compression JSON for Pareto plot")
+            p.add_argument("--partition-cuts", default=None, help="comma-separated layer indices to mark on divergence plot")
 
     tok = sub.add_parser("compare-tokenization", help="compare native rendered prompts & token IDs")
     tok.add_argument("reference", type=Path)
@@ -81,6 +84,27 @@ def main(argv=None):
     en.add_argument("--margin", type=float, required=True, help="allowed accuracy drop in percentage points")
     en.add_argument("--power", type=float, default=0.80)
     en.add_argument("--alpha", type=float, default=0.05)
+
+    fh = sub.add_parser("freeze-harness", help="freeze an EleutherAI lm-eval task into JSONL")
+    fh.add_argument("task", help="lm-eval task name (e.g. hellaswag, arc_easy, arc_challenge, mmlu, piqa, winogrande, gsm8k)")
+    fh.add_argument("--out", type=Path, required=True)
+    fh.add_argument("--exporter", type=Path, required=True, help="path to llama_eval_exporter")
+    fh.add_argument("--model", type=Path, required=True, help="path to GGUF model")
+    fh.add_argument("--tier", default="pilot", choices=("smoke", "quick", "pilot", "extended", "final"))
+    fh.add_argument("--limit", type=int, default=None)
+    fh.add_argument("--num-fewshot", type=int, default=0)
+    fh.add_argument("--ctx-size", type=int, default=2048)
+    fh.add_argument("--no-bos", action="store_true")
+    fh.add_argument("--seed", type=int, default=42)
+
+    rc = sub.add_parser("replay-compression", help="offline activation compression & quantization replay")
+    rc.add_argument("trace_dir", type=Path, help="directory containing captured .npz traces")
+    rc.add_argument("--tensors", default=None, help="comma-separated tensor names (default: all 2D activation tensors)")
+    rc.add_argument("--codecs", default=None, help="comma-separated codec names (default: all built-in codecs)")
+    rc.add_argument("--out", type=Path, default=None, help="optional JSON output path")
+    rc.add_argument("--zstd-level", type=int, default=3)
+    rc.add_argument("--dump-dir", type=Path, default=None, help="optional directory to save reconstructed .npy files")
+    rc.add_argument("--downstream-cmd", default=None, help="optional command template using {input_npy} {codec} {tensor} {case}")
 
     args = parser.parse_args(argv)
     try:
@@ -131,6 +155,25 @@ def main(argv=None):
         if args.command == "estimate-n":
             from .statistics import estimate_sample_size
             print(json.dumps(estimate_sample_size(args.discordance, args.margin, args.power, args.alpha), indent=2))
+            return 0
+        if args.command == "freeze-harness":
+            from .lm_harness import freeze_harness_task
+            res = freeze_harness_task(
+                args.task, args.out, args.exporter, args.model,
+                tier=args.tier, limit=args.limit, num_fewshot=args.num_fewshot,
+                max_context=args.ctx_size, add_bos=not args.no_bos, seed=args.seed,
+            )
+            print(json.dumps(res, indent=2))
+            return 0
+        if args.command == "replay-compression":
+            from .replay import replay_directory
+            tensors = [t.strip() for t in args.tensors.split(",") if t.strip()] if args.tensors else None
+            codecs = [c.strip() for c in args.codecs.split(",") if c.strip()] if args.codecs else None
+            res = replay_directory(
+                args.trace_dir, tensors=tensors, codecs=codecs, out_json=args.out,
+                zstd_level=args.zstd_level, downstream_cmd=args.downstream_cmd, dump_dir=args.dump_dir,
+            )
+            print(json.dumps({k: v for k, v in res.items() if k != "records"}, indent=2))
             return 0
 
         root = args.experiment

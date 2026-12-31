@@ -22,6 +22,22 @@ from .trace import arrays, compare
 
 def answer(row, case, suite, root: Path | None = None):
     obj = json.loads(read_response_bytes(row, root))
+    if suite["mode"] == "loglikelihood":
+        metric = suite.get("metric", "acc_norm")
+        pred_key = "pred_acc" if metric == "acc" else "pred_acc_norm"
+        margin_key = "margin_acc" if metric == "acc" else "margin_acc_norm"
+        pred = int(obj[pred_key])
+        gold = int(case["gold_index"])
+        return dict(
+            text=str(pred),
+            correct=pred == gold,
+            correct_acc=int(obj["pred_acc"]) == gold,
+            correct_acc_norm=int(obj["pred_acc_norm"]) == gold,
+            margin=float(obj[margin_key]),
+            invalid=False,
+            finish="loglikelihood",
+            seconds=row["elapsed"],
+        )
     choice = obj["choices"][0]
     text = choice["message"]["content"]
     value = parse(text, suite["scorer"])
@@ -104,7 +120,7 @@ def paired(db, left, right, suite, cases, results, decision,
             else:
                 both_wrong += 1
             identical += int(a["text"] == b["text"])
-            row["gold"] = case["expected"]
+            row["gold"] = str(case["gold_index"]) if suite["mode"] == "loglikelihood" else case["expected"]
 
     n = len(values)
     stats["paired"] = n
@@ -300,7 +316,7 @@ def report(root, db, cfg, cases, args):
         if not group:
             continue
         lines.extend(["", f"## {s['name']}", ""])
-        if s["mode"] == "generate":
+        if s["mode"] in ("generate", "loglikelihood"):
             lines.extend([
                 "| Reference → candidate | Paired | Scores | Change | Gains / losses | McNemar p | 90% CI (one-sided 95%) | Verdict |",
                 "|---|---:|---|---|---|---|---|---|",
@@ -324,7 +340,7 @@ def report(root, db, cfg, cases, args):
             summary["comparisons"].append(stats)
 
         # Apply Holm-Bonferroni correction across task comparisons in this suite
-        if s["mode"] == "generate":
+        if s["mode"] in ("generate", "loglikelihood"):
             pvals = [st["mcnemar"]["p_two_sided"] if "mcnemar" in st else 1.0 for st in suite_comps]
             adj = holm_bonferroni(pvals)
             for st, p_adj in zip(suite_comps, adj):
@@ -333,7 +349,7 @@ def report(root, db, cfg, cases, args):
 
         for st in suite_comps:
             a, b = st["reference"], st["candidate"]
-            if s["mode"] == "generate":
+            if s["mode"] in ("generate", "loglikelihood"):
                 scores = delta = flips = p_str = bounds = "—"
                 if st["paired"]:
                     lo, hi = st["primary_ci_p05_p95"]
@@ -369,4 +385,11 @@ def report(root, db, cfg, cases, args):
         writer = csv.DictWriter(f, fieldnames=list(dict.fromkeys(k for r in rows for k in r)))
         writer.writeheader()
         writer.writerows(rows)
+    if getattr(args, "plots", False):
+        from .plots import generate_report_plots
+        cuts = [int(x) for x in args.partition_cuts.split(",") if x.strip()] if getattr(args, "partition_cuts", None) else None
+        replay_p = getattr(args, "replay_json", None)
+        created = generate_report_plots(out, cfg, summary, replay_json_path=replay_p, partition_cuts=cuts)
+        for p in created:
+            print(p)
     print(out / "report.md")

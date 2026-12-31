@@ -175,11 +175,11 @@ def collect(db, cfg, cases, args, root: Path | None = None):
     suites = {s["name"]: s for s in cfg["suites"]}
     online_forced = bool(getattr(args, "online_forced", False))
     if args.traces or online_forced:
-        mode = "forced_tokens"
+        target_modes = ("forced_tokens", "loglikelihood")
     else:
-        mode = "generate"
-    todo = [c for c in cases if suites[c["suite"]]["mode"] == mode]
-    require(todo, "No matching cases. Use --traces DIR (or --online-forced for OpenGP) for forced_tokens suites.")
+        target_modes = ("generate",)
+    todo = [c for c in cases if suites[c["suite"]]["mode"] in target_modes]
+    require(todo, "No matching cases. Use --traces DIR (or --online-forced for OpenGP) for forced_tokens/loglikelihood suites.")
     use_external = (cfg["runner"].get("artifact_storage", "sqlite") == "external") and (root is not None)
 
     with lock():
@@ -230,8 +230,16 @@ def collect(db, cfg, cases, args, root: Path | None = None):
 
         for case in pending[:args.limit]:
             suite_cfg = suites[case["suite"]]
+            case_mode = suite_cfg["mode"]
             key = (args.backend, case["suite"], case["id"])
-            if args.traces:
+            if case_mode == "loglikelihood":
+                payload = {
+                    "suite": case["suite"],
+                    "case_id": case["id"],
+                    "n_choices": len(case["choices"]),
+                    "vocab_sha256": case["vocab_sha256"],
+                }
+            elif args.traces:
                 payload = {"ids": case["ids"], "positions": case["positions"]}
             elif online_forced:
                 out_dir = (root / "artifacts" / args.backend / f"r{replicate}") if root else Path("traces") / args.backend
@@ -259,7 +267,63 @@ def collect(db, cfg, cases, args, root: Path | None = None):
             raw = b""
             art_rel = None
             try:
-                if args.traces:
+                if case_mode == "loglikelihood":
+                    ch_records = []
+                    out_dir = (root / "artifacts" / args.backend / f"r{replicate}") if root else Path("traces") / args.backend
+                    for j, ch in enumerate(case["choices"]):
+                        ch_id = f"{case['id']}__c{j}"
+                        positions = list(range(ch["continuation_start"] - 1, len(ch["ids"]) - 1))
+                        ch_case = {
+                            "id": ch_id,
+                            "ids": ch["ids"],
+                            "positions": positions,
+                            "vocab_sha256": case["vocab_sha256"],
+                        }
+                        if args.traces:
+                            ch_raw = (args.traces / key[1] / (ch_id + ".npz")).read_bytes()
+                        else:
+                            ch_payload = {
+                                "suite": case["suite"],
+                                "case_id": ch_id,
+                                "ids": ch["ids"],
+                                "positions": positions,
+                                "vocab_sha256": case["vocab_sha256"],
+                                "tensors": [],
+                                "trace_dir": str(out_dir.resolve()),
+                                "execution_mode": case.get("execution_mode", "prefill_batch"),
+                            }
+                            if "prefill_len" in case:
+                                ch_payload["prefill_len"] = case["prefill_len"]
+                            status, resp_raw = http(b, b.get("forced_tokens_path", "/eval/forced_tokens"),
+                                                    cfg["runner"]["timeout_seconds"], ch_payload)
+                            require(status == 200, f"HTTP {status}: {resp_raw.decode(errors='replace')}")
+                            res = json.loads(resp_raw)
+                            require(res.get("ok") and res.get("trace_path"),
+                                    "Missing trace_path in /eval/forced_tokens response")
+                            ch_raw = Path(res["trace_path"]).read_bytes()
+                        arrs = arrays(ch_raw, ch_case, {"tensors": []})
+                        sum_lp = float(arrs["target_logprobs"].sum(dtype=float))
+                        len_norm = int(ch.get("byte_len") or ch.get("char_len") or len(positions))
+                        ch_records.append({
+                            "index": j,
+                            "sum_logprob": sum_lp,
+                            "norm_logprob": sum_lp / max(len_norm, 1),
+                            "n_tokens": len(positions),
+                            "len_norm": len_norm,
+                        })
+                    acc_scores = sorted((r["sum_logprob"], -r["index"]) for r in ch_records)[::-1]
+                    norm_scores = sorted((r["norm_logprob"], -r["index"]) for r in ch_records)[::-1]
+                    ll_obj = {
+                        "mode": "loglikelihood",
+                        "choices": ch_records,
+                        "pred_acc": -acc_scores[0][1],
+                        "pred_acc_norm": -norm_scores[0][1],
+                        "margin_acc": acc_scores[0][0] - acc_scores[1][0],
+                        "margin_acc_norm": norm_scores[0][0] - norm_scores[1][0],
+                        "vocab_sha256": case["vocab_sha256"],
+                    }
+                    raw = encode(ll_obj).encode()
+                elif args.traces:
                     raw = (args.traces / key[1] / (key[2] + ".npz")).read_bytes()
                     arrays(raw, case, suite_cfg)
                 elif online_forced:
@@ -286,7 +350,7 @@ def collect(db, cfg, cases, args, root: Path | None = None):
             elapsed = time.monotonic() - start
             checksum = hashlib.sha256(raw).hexdigest()
             stored_blob = raw
-            if state == "ok" and use_external and mode == "forced_tokens":
+            if state == "ok" and use_external and case_mode == "forced_tokens":
                 ext = f"artifacts/{args.backend}/r{replicate}/{case['suite']}/{case['id']}.npz"
                 write_atomic_bytes(root / ext, raw)
                 art_rel = ext

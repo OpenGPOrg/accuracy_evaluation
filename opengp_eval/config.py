@@ -87,6 +87,30 @@ def validate_case(case, suite, model):
         if "max_tokens" in case:
             positive(case["max_tokens"])
             require(case["max_tokens"] < model["context_tokens"], "Generation exceeds context")
+    elif suite["mode"] == "loglikelihood":
+        fields(case, "id choices gold_index vocab_sha256",
+               "group stratum doc_id execution_mode prefill_len")
+        choices = case["choices"]
+        require(isinstance(choices, list) and len(choices) >= 2,
+                "loglikelihood case requires at least 2 choices")
+        for ch in choices:
+            fields(ch, "ids continuation_start", "char_len byte_len label")
+            ids = ch["ids"]
+            cs = ch["continuation_start"]
+            require(isinstance(ids, list) and 2 <= len(ids) <= model["context_tokens"]
+                    and all(type(i) is int and i >= 0 for i in ids), "Invalid choice token IDs")
+            require(type(cs) is int and 1 <= cs < len(ids), "Invalid continuation_start")
+            for lk in ("char_len", "byte_len"):
+                if lk in ch:
+                    positive(ch[lk])
+        require(type(case["gold_index"]) is int and 0 <= case["gold_index"] < len(choices),
+                "Invalid gold_index")
+        require(re.fullmatch("[0-9a-f]{64}", case["vocab_sha256"]), "Bad vocabulary hash")
+        if "execution_mode" in case:
+            require(case["execution_mode"] in ("prefill_batch", "prefill_then_decode"),
+                    "Invalid execution_mode")
+        if "prefill_len" in case:
+            positive(case["prefill_len"])
     else:
         fields(case, "id ids positions vocab_sha256", "doc_id stratum execution_mode prefill_len")
         ids, pos = case["ids"], case["positions"]
@@ -192,11 +216,16 @@ def prepare(path, selected=None):
     cases = []
     cfg["suites"] = [s for s in cfg["suites"] if not selected or selected == s["name"]]
     for s in cfg["suites"]:
-        fields(s, "name source mode", "scorer revision split tensors")
+        fields(s, "name source mode", "scorer metric revision split tensors")
         if s["mode"] == "generate":
             require(s.get("scorer") in ("exact_trimmed", "choice", "number"), "Unknown scorer")
+            require("metric" not in s, "metric is only valid for loglikelihood suites")
+        elif s["mode"] == "loglikelihood":
+            require("scorer" not in s, "scorer is not valid for loglikelihood suites")
+            require(s.get("metric", "acc_norm") in ("acc", "acc_norm"), "Invalid loglikelihood metric")
         else:
-            require(s["mode"] == "forced_tokens" and "scorer" not in s, "Invalid suite mode")
+            require(s["mode"] == "forced_tokens" and "scorer" not in s and "metric" not in s,
+                    "Invalid suite mode")
             require(isinstance(s.get("tensors", []), list), "Expected a tensor list")
             for t in s.get("tensors", []):
                 require(name(t) not in ("ids", "positions", "vocab_sha256", "target_logprobs"),
