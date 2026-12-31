@@ -8,6 +8,11 @@ version = "0.1.0"
 requires-python = ">=3.11"
 dependencies = ["PyYAML>=6,<7", "numpy>=1.26,<3"]
 
+[project.optional-dependencies]
+benchmarks = ["lm-eval>=0.4.3,<1"]
+replay = ["zstandard>=0.22,<1"]
+plots = ["matplotlib>=3.8,<4"]
+
 [project.scripts]
 opengp-eval = "opengp_eval.__main__:main"
 
