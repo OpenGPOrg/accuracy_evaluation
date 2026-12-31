@@ -192,10 +192,24 @@ def freeze_harness_task(
     tok_inputs: list[tuple[str, str]] = []
     for idx, doc in enumerate(docs):
         cid = f"{task_name}_{idx:05d}"
-        ctx = task.fewshot_context(doc, num_fewshot=num_fewshot, rnd=None) if num_fewshot > 0 else task.doc_to_text(doc)
+        raw_ctx = task.doc_to_text(doc)
         if hasattr(task, "doc_to_choice"):
             choices = [str(c) for c in task.doc_to_choice(doc)]
             raw_gold = task.doc_to_target(doc)
+            # Inverted multiple-choice (e.g. WinoGrande): doc_to_text returns gold index (int),
+            # doc_to_choice returns candidate prefixes, and doc_to_target returns shared suffix.
+            if isinstance(raw_ctx, int) and not isinstance(raw_ctx, bool) and isinstance(raw_gold, str):
+                require(num_fewshot == 0, f"Few-shot inverted task {task_name!r} is not supported yet")
+                gold_idx = raw_ctx
+                target_suffix = raw_gold
+                for j, prefix in enumerate(choices):
+                    sep = "" if (not prefix or prefix.endswith((" ", "\n")) or target_suffix.startswith((" ", "\n"))) else " "
+                    tok_inputs.append((f"{cid}__ctx{j}", prefix))
+                    tok_inputs.append((f"{cid}__c{j}", prefix + sep + target_suffix))
+                raw_items.append((cid, "inverted", choices, target_suffix, gold_idx))
+                continue
+
+            ctx = task.fewshot_context(doc, num_fewshot=num_fewshot, rnd=None) if num_fewshot > 0 else raw_ctx
             if isinstance(raw_gold, int):
                 gold_idx = raw_gold
             elif str(raw_gold).strip() in choices:
@@ -211,19 +225,52 @@ def freeze_harness_task(
             # Preserve single-space separation convention used by lm-eval
             sep = "" if (not ctx or ctx.endswith((" ", "\n")) or ch.startswith((" ", "\n"))) else " "
             tok_inputs.append((f"{cid}__c{j}", ctx + sep + ch))
-        raw_items.append((cid, ctx, choices, gold_idx))
+        raw_items.append((cid, "standard", ctx, choices, gold_idx))
 
     tok_map, vocab_sha = _tokenize_texts_with_exporter(exporter, model, tok_inputs, add_bos=add_bos)
     cases = []
-    for cid, ctx, choices, gold_idx in raw_items:
-        ctx_ids = tok_map[f"{cid}__ctx"]
-        full_ids = [tok_map[f"{cid}__c{j}"] for j in range(len(choices))]
-        cases.append(
-            build_loglikelihood_case(
-                cid, ctx, choices, gold_idx, ctx_ids, full_ids, vocab_sha,
-                group=task_name, stratum=task_name, max_context=max_context,
+    for item in raw_items:
+        cid, kind = item[0], item[1]
+        if kind == "inverted":
+            _, _, prefixes, target_suffix, gold_idx = item
+            ch_list = []
+            for j in range(len(prefixes)):
+                ctx_ids = tok_map[f"{cid}__ctx{j}"]
+                full_ids = tok_map[f"{cid}__c{j}"]
+                if len(full_ids) > max_context:
+                    ov = len(full_ids) - max_context
+                    full_ids = full_ids[ov:]
+                    cont_start = max(1, min(len(ctx_ids) - ov, len(full_ids) - 1))
+                else:
+                    lcp = 0
+                    lim = min(len(ctx_ids), len(full_ids) - 1)
+                    while lcp < lim and ctx_ids[lcp] == full_ids[lcp]:
+                        lcp += 1
+                    cont_start = max(1, min(lcp, len(full_ids) - 1))
+                ch_list.append({
+                    "ids": full_ids,
+                    "continuation_start": cont_start,
+                    "char_len": max(1, len(target_suffix)),
+                    "byte_len": max(1, len(target_suffix.encode("utf-8"))),
+                })
+            cases.append({
+                "id": cid,
+                "choices": ch_list,
+                "gold_index": int(gold_idx),
+                "vocab_sha256": vocab_sha,
+                "stratum": task_name,
+                "group": task_name,
+            })
+        else:
+            _, _, ctx, choices, gold_idx = item
+            ctx_ids = tok_map[f"{cid}__ctx"]
+            full_ids = [tok_map[f"{cid}__c{j}"] for j in range(len(choices))]
+            cases.append(
+                build_loglikelihood_case(
+                    cid, ctx, choices, gold_idx, ctx_ids, full_ids, vocab_sha,
+                    group=task_name, stratum=task_name, max_context=max_context,
+                )
             )
-        )
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text("".join(json.dumps(c, ensure_ascii=False) + "\n" for c in cases))
     return {
