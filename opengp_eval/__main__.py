@@ -97,6 +97,10 @@ def main(argv=None):
     fh.add_argument("--no-bos", action="store_true")
     fh.add_argument("--seed", type=int, default=42)
 
+    el = sub.add_parser("expand-loglikelihood", help="flatten loglikelihood JSONL into per-choice forced_tokens JSONL for native exporters")
+    el.add_argument("input", type=Path)
+    el.add_argument("--out", type=Path, required=True)
+
     rc = sub.add_parser("replay-compression", help="offline activation compression & quantization replay")
     rc.add_argument("trace_dir", type=Path, help="directory containing captured .npz traces")
     rc.add_argument("--tensors", default=None, help="comma-separated tensor names (default: all 2D activation tensors)")
@@ -164,6 +168,10 @@ def main(argv=None):
                 max_context=args.ctx_size, add_bos=not args.no_bos, seed=args.seed,
             )
             print(json.dumps(res, indent=2))
+            return 0
+        if args.command == "expand-loglikelihood":
+            from .lm_harness import expand_loglikelihood_jsonl
+            print(json.dumps(expand_loglikelihood_jsonl(args.input, args.out), indent=2))
             return 0
         if args.command == "replay-compression":
             from .replay import replay_directory

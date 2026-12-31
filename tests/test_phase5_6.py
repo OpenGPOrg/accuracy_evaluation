@@ -10,7 +10,7 @@ import numpy as np
 import yaml
 
 from opengp_eval.config import load, prepare
-from opengp_eval.lm_harness import build_loglikelihood_case
+from opengp_eval.lm_harness import build_loglikelihood_case, expand_loglikelihood_jsonl
 from opengp_eval.replay import apply_codec, replay_directory
 from opengp_eval.report import report
 from opengp_eval.runner import collect, connect
@@ -188,6 +188,29 @@ class Phase5LoglikelihoodTests(unittest.TestCase):
             }))
             with self.assertRaises(ValueError):
                 prepare(cfg_path)
+
+    def test_expand_loglikelihood_jsonl(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inp = root / "ll.jsonl"
+            out = root / "flat.jsonl"
+            inp.write_text(json.dumps({
+                "id": "q1",
+                "choices": [
+                    {"ids": [1, 2, 10, 11], "continuation_start": 2},
+                    {"ids": [1, 2, 20], "continuation_start": 2},
+                ],
+                "gold_index": 0,
+                "vocab_sha256": VOCAB_SHA,
+            }) + "\n")
+            res = expand_loglikelihood_jsonl(inp, out)
+            self.assertEqual(res["cases"], 1)
+            self.assertEqual(res["choice_rows"], 2)
+            rows = [json.loads(l) for l in out.read_text().splitlines()]
+            self.assertEqual(rows[0]["id"], "q1__c0")
+            self.assertEqual(rows[0]["positions"], [1, 2])
+            self.assertEqual(rows[1]["id"], "q1__c1")
+            self.assertEqual(rows[1]["positions"], [1])
 
 
 class Phase6ReplayTests(unittest.TestCase):

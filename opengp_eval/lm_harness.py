@@ -236,6 +236,38 @@ def freeze_harness_task(
     }
 
 
+def expand_loglikelihood_jsonl(in_path: Path, out_path: Path) -> dict:
+    """Flatten a frozen `mode: loglikelihood` JSONL into per-choice `forced_tokens` JSONL.
+
+    Native exporters (`llama_eval_exporter`, `opengp_eval_exporter`) score each choice
+    independently as `<case_id>__c<j>.npz`, which `runner.py --traces` imports directly.
+    """
+    n_cases = 0
+    n_choices = 0
+    rows: list[str] = []
+    for line in in_path.read_text().splitlines():
+        if not line.strip():
+            continue
+        case = json.loads(line)
+        cid = case["id"]
+        vocab_sha = case["vocab_sha256"]
+        n_cases += 1
+        for j, ch in enumerate(case["choices"]):
+            ids = ch["ids"]
+            cs = int(ch["continuation_start"])
+            positions = list(range(cs - 1, len(ids) - 1))
+            rows.append(json.dumps({
+                "id": f"{cid}__c{j}",
+                "ids": ids,
+                "positions": positions,
+                "vocab_sha256": vocab_sha,
+            }))
+            n_choices += 1
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text("".join(r + "\n" for r in rows))
+    return {"cases": n_cases, "choice_rows": n_choices, "out": str(out_path)}
+
+
 def make_live_lm_adapter(
     base_url: str,
     model_id: str,
