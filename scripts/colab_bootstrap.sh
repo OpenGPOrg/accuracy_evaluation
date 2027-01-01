@@ -156,9 +156,13 @@ if [[ "${ROLE}" == "single" ]]; then
     -DOPENGP_BUILD_DIR="${OPENGP_DIR}/build-eval"
   cmake --build "${WORK_ROOT}/accuracy_evaluation/native/build" -j"$(nproc)"
 
-  # Install minimal Python package for validation/reporting on Colab
-  python3 -m venv "${WORK_ROOT}/accuracy_evaluation/venv"
-  "${WORK_ROOT}/accuracy_evaluation/venv/bin/pip" install -q -e "${WORK_ROOT}/accuracy_evaluation[replay,plots]"
+  # Install minimal Python package for validation/reporting on Colab (fallback to system python if ensurepip is absent)
+  if python3 -m venv "${WORK_ROOT}/accuracy_evaluation/venv" 2>/dev/null; then
+    "${WORK_ROOT}/accuracy_evaluation/venv/bin/pip" install -q -e "${WORK_ROOT}/accuracy_evaluation[replay,plots]"
+  else
+    echo "[warn] python3 -m venv unavailable (missing ensurepip); installing lightweight deps globally"
+    pip install -q PyYAML numpy matplotlib zstandard
+  fi
   echo "[done] Single-node exporters ready:"
   ls -lh "${WORK_ROOT}/accuracy_evaluation/native/build/"{llama_eval_exporter,opengp_eval_exporter} \
          "${LLAMA_DIR}/build/bin/llama-perplexity"

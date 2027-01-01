@@ -1,0 +1,33 @@
+{
+  "variant": "dist-E-fp16-zstd",
+  "matched_packets": 3466,
+  "unmatched_sends": 0,
+  "unmatched_recvs": 0,
+  "mismatches": 0,
+  "forward_split_zstd": {
+    "edge": "L16-T1",
+    "packets": 1733,
+    "original_bytes": 1114226688,
+    "payload_bytes": 955834154,
+    "savings_pct": 14.2155,
+    "compression_ratio": 1.1657
+  },
+  "return_raw_fp16": {
+    "edge": "L32-T6",
+    "packets": 1733,
+    "original_bytes": 1114226688,
+    "payload_bytes": 1114226688
+  },
+  "total_vs_fp16_raw": {
+    "original_bytes": 2228453376,
+    "payload_bytes": 2070060842,
+    "savings_pct": 7.1077,
+    "compression_ratio": 1.0765
+  },
+  "total_vs_fp32_raw": {
+    "original_bytes": 4456906752,
+    "payload_bytes": 2070060842,
+    "savings_pct": 53.5539,
+    "compression_ratio": 2.153
+  }
+}

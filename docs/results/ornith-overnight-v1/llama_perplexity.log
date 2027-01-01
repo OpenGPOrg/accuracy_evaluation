@@ -1,0 +1,25 @@
+0.01.273.834 W model has unused tensor blk.32.attn_norm.weight (size = 16384 bytes) -- ignoring
+0.01.273.868 W model has unused tensor blk.32.post_attention_norm.weight (size = 16384 bytes) -- ignoring
+0.01.273.917 W model has unused tensor blk.32.attn_q.weight (size = 18874368 bytes) -- ignoring
+0.01.273.941 W model has unused tensor blk.32.attn_k.weight (size = 2359296 bytes) -- ignoring
+0.01.273.965 W model has unused tensor blk.32.attn_v.weight (size = 3440640 bytes) -- ignoring
+0.01.274.007 W model has unused tensor blk.32.attn_output.weight (size = 9437184 bytes) -- ignoring
+0.01.274.033 W model has unused tensor blk.32.attn_q_norm.weight (size = 1024 bytes) -- ignoring
+0.01.274.039 W model has unused tensor blk.32.attn_k_norm.weight (size = 1024 bytes) -- ignoring
+0.01.274.046 W model has unused tensor blk.32.ffn_gate.weight (size = 28311552 bytes) -- ignoring
+0.01.274.072 W model has unused tensor blk.32.ffn_down.weight (size = 41287680 bytes) -- ignoring
+0.01.274.096 W model has unused tensor blk.32.ffn_up.weight (size = 28311552 bytes) -- ignoring
+0.01.274.123 W model has unused tensor blk.32.nextn.eh_proj.weight (size = 18874368 bytes) -- ignoring
+0.01.274.151 W model has unused tensor blk.32.nextn.enorm.weight (size = 16384 bytes) -- ignoring
+0.01.274.159 W model has unused tensor blk.32.nextn.hnorm.weight (size = 16384 bytes) -- ignoring
+0.01.274.198 W model has unused tensor blk.32.nextn.shared_head_norm.weight (size = 16384 bytes) -- ignoring
+0.11.953.357 I cmn          init: llama threadpool init, n_threads = 1
+0.12.105.301 I 
+0.12.105.775 I system_info: n_threads = 1 (n_threads_batch = 1) / 2 | CUDA : ARCHS = 750 | USE_GRAPHS = 1 | FA_QUANTS = q4_0-q4_0,q8_0-q8_0,f16-f16,bf16-bf16,f8_e4m3-f8_e4m3 | CPU : SSE3 = 1 | SSSE3 = 1 | AVX = 1 | AVX2 = 1 | F16C = 1 | FMA = 1 | BMI2 = 1 | AVX512 = 1 | LLAMAFILE = 1 | OPENMP = 1 | REPACK = 1 | 
+0.12.106.070 I perplexity: tokenizing the input ..
+0.12.770.487 I perplexity: tokenization took 664.404 ms
+0.12.770.922 I perplexity: calculating perplexity over 32 chunks, n_ctx=512, batch_size=2048, n_seq=4
+0.16.187.733 I perplexity: 3.42 seconds per pass - ETA 0.45 minutes
+[1]5.5976,[2]6.9467,[3]7.3576,[4]7.8286,[5]7.9737,[6]8.4642,[7]8.8366,[8]8.8361,[9]9.3406,[10]9.5303,[11]9.6095,[12]9.5142,[13]9.6053,[14]9.5352,[15]9.3159,[16]9.5888,[17]9.2185,[18]9.1637,[19]9.4163,[20]9.1961,[21]9.0923,[22]8.9246,[23]8.7470,[24]8.4311,[25]8.1191,[26]8.0240,[27]7.8167,[28]7.8289,[29]7.6985,[30]7.6166,[31]7.6374,[32]7.6544,
+0.43.361.368 I Final estimate: PPL = 7.6544 +/- 0.22333
+
