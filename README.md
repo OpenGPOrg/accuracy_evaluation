@@ -1,148 +1,92 @@
-# OpenGP accuracy evaluation
+# OpenGP Accuracy Evaluation (v2)
 
-Run the same frozen prompts on llama.cpp and OpenGP **one server at a time**. Each response is committed to SQLite. Switch servers after any completed case, then produce paired comparisons offline. No second GPU or simultaneous access to the endpoints is needed.
+Research-grade, reproducible evaluation framework for comparing **OpenGP** (single-node and distributed pipeline-parallel deployments with activation compression) against **unmodified `llama.cpp`**.
 
-This release supports chat generation, answer scoring, importing teacher-forced NumPy traces and auditing captured lossless wire bytes. The included 20 questions are a smoke test. They cannot establish general model quality. Neither server's chat API supplies the full tensors needed for numerical parity. See [diagnostic formats](DIAGNOSTICS.md) and the [research plan](IMPLEMENTATION_PLAN.md).
+> **Verified results (Ornith-1.5-9B, Tesla T4, 4,431 scored items across `L`, `S`, `A`–`E`):**
+> - OpenGP `dist-E-fp16-zstd` vs `llama.cpp`: **`+0.001%` ΔPPL** (WikiText-2, 128 windows), **`68.20% → 68.20%` (`+0.00 pp`)** across 500 pooled EleutherAI items, **`53.55%` total wire savings (`2.15×`)**, and **`0` byte mismatches across `3,466` packets**.
+> - Partitioning (`S → A`) and lossless `split_zstd` (`A → B`, `D → E`): **`0` KL, `0.000%` ΔPPL, and `0/0` flips**.
+> - Full report & charts: **[docs/RESULTS.md](docs/RESULTS.md)** · Methodology: **[docs/METHODOLOGY.md](docs/METHODOLOGY.md)** · Setup: **[docs/EXPERIMENT_SETUP.md](docs/EXPERIMENT_SETUP.md)**.
 
-## Install and prepare
+---
 
-Run from `accuracy_evaluation/` on a Linux controller with Python 3.11 or newer. The controller can be a laptop. Keep all collections for the GPU on the same controller and user account. A local advisory lock prevents two collectors under that account from running together. It cannot coordinate different hosts or prevent manual GPU use.
+## Documentation Index
+
+- **[docs/README.md](docs/README.md)** — Documentation overview
+- **[docs/METHODOLOGY.md](docs/METHODOLOGY.md)** — Phases 0–6, metrics, statistical tests, and interpretation
+- **[docs/EXPERIMENT_SETUP.md](docs/EXPERIMENT_SETUP.md)** — Model/branch pins, hardware, matrix definitions, and reproduction steps
+- **[docs/RESULTS.md](docs/RESULTS.md)** — Full Ornith-1.5-9B results, embedded plots, wire audit, compression replay, and findings
+- **[DIAGNOSTICS.md](DIAGNOSTICS.md)** — Low-level trace & wire JSONL formats
+
+## Key Capabilities
+
+- **Zero-modification `llama.cpp` baseline** (`others/llama_cpp` pinned at `76559a2ae`) via standalone `native/llama_eval_exporter` and `native/opengp_eval_exporter` (sharing `opengp-vocab-v2` hashing).
+- **Teacher-forced numerical parity:** `embedding`, `block_i`, `final_norm`, `logits` with MAE, RMSE, relative L2, cosine, KL/JS, top-1/5/10, and first-divergence detection.
+- **Perplexity:** Sliding-window WikiText-2 (`prepare-corpus`, `validate-ppl` cross-check against `llama-perplexity`).
+- **Academic benchmarks (`lm-eval`):** `freeze-harness` (supports standard and inverted tasks like `winogrande`), `expand-loglikelihood`, and live `OpenGPEvalLM` adapter with `acc` / `acc_norm`, exact McNemar, Tango score CI, document-clustered bootstrap, and Holm–Bonferroni correction.
+- **Lossless wire auditing:** `merge-wire` + `audit-wire` proving packet completeness and bit-exact round-trips across distributed edges.
+- **Offline compression replay & plots:** `replay-compression` (11 codecs including `split_zstd`, INT8/INT4, and outlier-aware FP16+INT8) and `report --plots`.
+- **Cloud-ready automation:** Headless `google-colab-cli` + GCP `nohup` scripts under [`scripts/`](scripts/).
+
+---
+
+## Quick Start
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install -e .
+python3 -m venv venv
+source venv/bin/activate
+python -m pip install -e ".[benchmarks,replay,plots]"
 python -m unittest discover -s tests -v
-cp experiment.example.yaml pilot.yaml
 ```
 
-Edit [pilot.yaml's template](experiment.example.yaml) before preparing. Use the real POST URLs including their paths. For a quick two-server trial keep just the first two backends and remove the entire `comparisons` list. Reference comparisons are added automatically. The full example schedules five deployments across 100 case/backend combinations.
-
+### Build Native Exporters + OpenGP Diagnostics
 ```bash
-python -m opengp_eval prepare pilot.yaml
-python -m opengp_eval status qwen25-pilot
+./scripts/build_eval_stack.sh --cuda --no-libp2p   # or --cpu --with-libp2p
 ```
 
-Preparation reads local files only. It hashes the GGUF, validates settings and freezes ordered cases plus configuration in `runs/qwen25-pilot/`. If the controller lacks weights, replace `model.gguf` with `model.gguf_sha256` from `sha256sum MODEL.gguf` on the serving host. Verify every copy. Relative paths in YAML resolve beside the YAML. Pass the printed directory instead of the experiment name when using a custom output location.
-
-Subsequent commands use the frozen manifest. Changing the original YAML has no effect until preparation. Repeating preparation with identical inputs is safe. Change the experiment name for different prompts, settings, backend lists or model builds. Use `prepare pilot.yaml --suite smoke` to freeze only that suite. Later commands also accept `--suite NAME` to select from already frozen cases.
-
-## Run one server at a time
-
-The controller does not start or stop the servers. The examples below assume built binaries and use loopback. Update the YAML addresses accordingly or use a private network or SSH tunnel to the GPU server. Start each server in a separate terminal from the controller commands. Wait for readiness before collecting.
-
-### 1. llama.cpp reference
-
-From the repository root on the server, using the [local server options](../others/llama_cpp/tools/server/README.md), run
-
+### Freeze Datasets & Benchmarks
 ```bash
-MODEL=opengp_dis_libp2p/models/qwen2.5-1.5b-instruct-q4_k_m.gguf
-others/llama_cpp/build/bin/llama-server -m "$MODEL" --alias qwen25 \
-  --host 127.0.0.1 --port 8080 -c 4096 -np 1 -ngl 99
+MODEL=/path/to/Ornith-1.5-9B-Q4_K_M.gguf
+L_EXP=native/build/llama_eval_exporter
+PY=venv/bin/python
+
+"$PY" scripts/prepare_datasets.py --datasets wikitext2-test --freeze-ppl \
+  --exporter "$L_EXP" --model "$MODEL" --ctx-size 512 --stride 256 --max-windows 128 \
+  --out cases/wikitext2_overnight.jsonl
+
+for TASK in arc_easy arc_challenge hellaswag piqa winogrande; do
+  "$PY" -m opengp_eval freeze-harness "$TASK" --tier quick \
+    --out "cases/${TASK}_quick.jsonl" --exporter "$L_EXP" --model "$MODEL"
+  "$PY" -m opengp_eval expand-loglikelihood "cases/${TASK}_quick.jsonl" \
+    --out "cases/${TASK}_quick_choices.jsonl"
+done
 ```
 
-On the controller, run
-
+### Run Offline Analysis, Wire Audit, Replay & Plots
 ```bash
-python -m opengp_eval run qwen25-pilot --backend llama-cpp --limit 5
-python -m opengp_eval status qwen25-pilot
+"$PY" -m opengp_eval prepare ornith_overnight.yaml
+"$PY" -m opengp_eval run ornith-overnight-v1 --backend llama-cpp     --traces runs/single_node_t4/traces_L
+"$PY" -m opengp_eval run ornith-overnight-v1 --backend opengp-single --traces runs/single_node_t4/traces_S
+"$PY" -m opengp_eval run ornith-overnight-v1 --backend dist-E-fp16-zstd --online-forced
+
+"$PY" -m opengp_eval merge-wire --wire-dirs <head_wire> <worker_wire> --out packets.jsonl
+"$PY" -m opengp_eval audit-wire packets.jsonl
+
+"$PY" -m opengp_eval replay-compression runs/ornith-overnight-v1/artifacts/llama-cpp/r0/parity \
+  --tensors block_0,final_norm --out runs/ornith-overnight-v1/replay.json
+"$PY" -m opengp_eval report ornith-overnight-v1 \
+  --plots --replay-json runs/ornith-overnight-v1/replay.json --partition-cuts 16
 ```
 
-This commits the first five cases and exits. For normal campaigns omit `--limit` and finish the reference in one session. Stop llama.cpp and check GPU memory with `nvidia-smi` before starting OpenGP.
+## Automation Scripts (`scripts/`)
 
-### 2. OpenGP single node
-
-From the repository root on the server, run
-
-```bash
-opengp_dis_libp2p/build/opengp_server \
-  --model opengp_dis_libp2p/models/qwen2.5-1.5b-instruct-q4_k_m.gguf \
-  --model-name qwen25 --host 127.0.0.1 --port 8081 --device gpu \
-  --ctx-size 4096 --kv-precision f16 --no-think
-```
-
-On the controller, run
-
-```bash
-python -m opengp_eval run qwen25-pilot --backend opengp-single-node
-python -m opengp_eval report qwen25-pilot --partial
-```
-
-If you paused the reference, stop OpenGP, restart the same llama.cpp deployment and run
-
-```bash
-python -m opengp_eval resume qwen25-pilot --backend llama-cpp
-```
-
-Both `run` and `resume` skip checksummed successes. After a failure or Ctrl+C during a request, verify the previous server has finished or restart it before adding `--retry-failed`. No automatic retry occurs because a timed-out server may still be generating. Each failed request counts toward `max_attempts`. Interrupted attempts remain recorded without consuming the failure budget. Once exhausted, preserve the failed run and prepare a new experiment. After a hard kill the next collector marks stale running rows interrupted.
-
-### 3. OpenGP distributed
-
-Skip this section for the two-backend configuration. Use the same checkpoint on each participant. Example loopback setup from `opengp_dis_libp2p/` in separate terminals, after installing the coordinator requirements and building the executor. Check available memory before placing both stages on the same GPU.
-
-```bash
-python3 coordinator/coordinator.py --host 127.0.0.1 --port 8765 --planner base --tail-lm-head off
-```
-```bash
-./build/opengp_executor --role worker --listen-port 9002 --transport libp2p --libp2p-allow-loopback
-```
-```bash
-./build/opengp_executor --role server --listen-port 9001 --transport libp2p --libp2p-allow-loopback \
-  --model qwen2.5-1.5b-instruct-q4_k_m.gguf --ctx-size 4096 --kv-precision f16 \
-  --min-nodes 2 --wire-dtype fp32 --final-dtype fp32 --no-think --host 127.0.0.1 --port 8082
-```
-
-Check actual layer assignments, device placement, negotiated precision, sampler location and that packets cross the cut. A one-stage fallback invalidates this comparison. Record verified values on the controller in `runs/current-deployment.json`. For example, replace the placeholder hash and build below with actual evidence.
-
-```json
-{
-  "gguf_sha256": "REPLACE_WITH_64_LOWERCASE_HEX_DIGITS",
-  "build": "REPLACE_WITH_COMMIT_AND_BUILD_ID",
-  "deployment": {"stages": 2, "lm_head": "head", "wire": "fp32", "final": "fp32", "codec": "raw"}
-}
-```
-
-The runner checks the record against YAML and pins its contents on first collection. Include stable extra fields for hardware, layer map, route or launch flags if useful. Keep volatile session IDs outside this file. You can also set `evidence` on a single-node backend with the deployment object omitted. Shared distributed endpoints require evidence because the health response cannot distinguish precision variants. The runner cannot independently verify that a manually supplied record is current.
-
-Run each row separately. Stop the previous deployment, change both server flags as needed, verify the new session and refresh the evidence file before the next row. The values are startup parameters, never chat request fields.
-
-| Controller command | Wire | Final hidden |
-|---|---|---|
-| `python -m opengp_eval run qwen25-pilot --backend opengp-distributed` | fp32 | fp32 |
-| `python -m opengp_eval run qwen25-pilot --backend opengp-wire16` | fp16 | fp32 |
-| `python -m opengp_eval run qwen25-pilot --backend opengp-default16` | fp16 | fp16 |
-
-## Read the report
-
-```bash
-python -m opengp_eval report qwen25-pilot
-```
-
-Reports require all selected cases unless you add `--partial`. Find outputs in `runs/qwen25-pilot/reports/_all/` or the selected suite directory.
-
-- `report.md` shows coverage, paired scores, change, gains, losses and bootstrap bounds. A gain means only the candidate got the answer right. Inspect losses even if net change is zero.
-- `summary.json` includes session metadata, invalid answer counts, exact text matches and paired p50/p95 end-to-end HTTP times. These include network time. Trace imports have no inference timing.
-- `cases.csv` contains paired states, outputs, expected answers, finish reasons, usage and per-case diagnostics. Treat generated text as untrusted data when importing into spreadsheets.
-- `state.sqlite` retains requests, response bodies, attempts and checksums. Keep it together with `manifest.json` and `cases.jsonl`. These files can contain private prompts and outputs. Keep raw data out of source control.
-
-The change is candidate minus reference in percentage points. Bootstrap p05 and p95 are the two one-sided 95% percentile bounds, together a central 90% interval. Each case is treated as an independent unit. The optional margins produce exploratory labels only. Fewer than 30 pairs, degenerate bounds, or fewer than five gains or losses for chat yield inconclusive labels when margins are set. These conservative screening rules do not replace a powered, held-out non-inferiority study. Cache reuse, tokenization differences and unverified deployment settings can affect results.
-
-## Add cases and backends
-
-Each JSONL line is one independent case. For example,
-
-```json
-{"id":"sum","messages":[{"role":"user","content":"Reply with just 17 + 25."}],"expected":"42","max_tokens":16}
-```
-
-Use unique file-safe IDs per suite. The optional per-case token budget overrides the shared budget. Ensure rendered prompt plus generation fits context. The controller cannot count native chat tokens in advance. A suite has `name`, `source`, `mode: generate`, `scorer` and optional dataset `revision` and `split`.
-
-| Scorer | Rule |
+| Script / Guide | Purpose |
 |---|---|
-| `exact_trimmed` | Strip surrounding whitespace and compare case-sensitively. |
-| `choice` | Accept a single ASCII letter, ignoring case. This is a generated-choice proxy. |
-| `number` | Compare signed decimal values, optionally with thousands separators. Use the text after the last `####` if present. |
+| [scripts/run_all_5_loopback.sh](scripts/run_all_5_loopback.sh) | Sequential 1-VM T4 runner for `A → B → C → D → E` with Drive backups & resume |
+| [scripts/colab_watch.py](scripts/colab_watch.py) | Live progress poller + Colab Jupyter kernel keepalive |
+| [scripts/colab_bootstrap.sh](scripts/colab_bootstrap.sh) | Headless Colab VM bootstrap (CUDA + Go 1.26+ + `llama.cpp` + OpenGP) |
+| [scripts/gcp_start_services.sh](scripts/gcp_start_services.sh) | GCP Coordinator + persistent-key Relay under `nohup` auto-restart |
+| [scripts/overnight_supervisor.sh](scripts/overnight_supervisor.sh) | Retry/restart supervisor for `--online-forced` runs |
+| [scripts/overnight_experiment.md](scripts/overnight_experiment.md) | Full headless overnight runbook |
+| [scripts/smoke_experiment.md](scripts/smoke_experiment.md) · [scripts/colab_worker_guide.md](scripts/colab_worker_guide.md) | Pilot & notebook worker guides |
 
-Invalid answers count as wrong. Failed HTTP requests are reported as missing pairs. For standard benchmarks preserve official splits, task prompts, scorer and likelihood protocols separately. No benchmark datasets are downloaded.
-
-Use `adapter: llama_cpp` or `adapter: opengp`. The former sends thinking through `chat_template_kwargs`, the latter uses `enable_thinking`. The shared sampler is sent explicitly. The only supported cache policy is `server_default`. Both OpenGP paths may reuse prefixes. The collector checks only the active server via `/health` and `/v1/models` before generation. Override these with `health_path` and `models_path` for a reverse proxy. For bearer auth set `api_key_env` to an environment variable name. Never place tokens in YAML or evidence files. Use HTTPS for remote credentials.
+> Raw `.npz` traces, SQLite DBs, `.zip`/`.tar.gz` archives, and downloaded datasets are gitignored. Lightweight summary outputs and plots for the verified Ornith-1.5-9B campaign are committed under [docs/](docs/).

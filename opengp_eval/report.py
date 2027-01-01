@@ -201,14 +201,20 @@ def _format_matrix_section(cfg, summary) -> list[str]:
     cands = [b["name"] for b in cfg["backends"] if b["name"] != ref]
     if not cands:
         return []
-    by_cand = {c: {} for c in cands}
+    by_cand = {c: {"tasks": []} for c in cands}
     for comp in summary["comparisons"]:
         if comp["reference"] == ref and comp["candidate"] in by_cand:
             c = comp["candidate"]
             if "left_ppl" in comp:
-                by_cand[c]["trace"] = comp
+                # Keep tensor metrics from the suite that actually captured tensors (e.g. parity),
+                # and perplexity from the largest token-count suite (e.g. ppl / WikiText-2).
+                if comp.get("tensor_case_means"):
+                    by_cand[c]["tensors"] = comp
+                prev_ppl = by_cand[c].get("ppl")
+                if prev_ppl is None or comp.get("tokens", 0) > prev_ppl.get("tokens", 0):
+                    by_cand[c]["ppl"] = comp
             elif "left_accuracy" in comp:
-                by_cand[c]["task"] = comp
+                by_cand[c]["tasks"].append(comp)
 
     header = "| Metric | " + ref + " | " + " | ".join(cands) + " |"
     sep = "|---|---:|" + "---:|" * len(cands)
@@ -219,14 +225,26 @@ def _format_matrix_section(cfg, summary) -> list[str]:
         lines.append(f"| {label} | {ref_val} | " + " | ".join(vals) + " |")
 
     def _t(d, tensor, metric, fmt):
-        tr = d.get("trace")
+        tr = d.get("tensors")
         if not tr:
             return "—"
         m = tr.get("tensor_case_means", {}).get(tensor, {}).get(metric)
         return fmt.format(m) if m is not None else "—"
 
-    ref_ppl = next((by_cand[c]["trace"]["left_ppl"] for c in cands if "trace" in by_cand[c]), None)
-    ref_acc = next((by_cand[c]["task"]["left_accuracy"] for c in cands if "task" in by_cand[c]), None)
+    def _pooled_task(d):
+        tasks = d.get("tasks") or []
+        if not tasks:
+            return None
+        n = sum(t["paired"] for t in tasks)
+        if not n:
+            return None
+        left_ok = sum(t["both_correct"] + t["losses"] for t in tasks)
+        right_ok = sum(t["both_correct"] + t["gains"] for t in tasks)
+        return left_ok / n, right_ok / n, (right_ok - left_ok) * 100.0 / n, n
+
+    ref_ppl = next((by_cand[c]["ppl"]["left_ppl"] for c in cands if "ppl" in by_cand[c]), None)
+    pooled_ref = next((_pooled_task(by_cand[c]) for c in cands if _pooled_task(by_cand[c]) is not None), None)
+    ref_acc_label = f"{pooled_ref[0]:.2%} (n={pooled_ref[3]})" if pooled_ref is not None else "—"
 
     row_vals("Embedding cosine", "Reference", lambda d: _t(d, "embedding", "cosine", "{:.6f}"))
     row_vals("Final hidden RMSE", "Reference", lambda d: _t(d, "final_norm", "rmse", "{:.5g}"))
@@ -236,15 +254,16 @@ def _format_matrix_section(cfg, summary) -> list[str]:
     row_vals("Top-5 overlap", "Reference", lambda d: _t(d, "logits", "top5", "{:.2%}"))
     row_vals("Top-10 overlap", "Reference", lambda d: _t(d, "logits", "top10", "{:.2%}"))
     row_vals("Perplexity", f"{ref_ppl:.3f}" if ref_ppl is not None else "—",
-             lambda d: f"{d['trace']['right_ppl']:.3f}" if "trace" in d else "—")
+             lambda d: f"{d['ppl']['right_ppl']:.3f}" if "ppl" in d else "—")
     row_vals("Relative PPL increase", "Reference",
-             lambda d: f"{d['trace']['relative_ppl_increase']:+.3%}" if "trace" in d else "—")
-    row_vals("Task accuracy", f"{ref_acc:.2%}" if ref_acc is not None else "—",
-             lambda d: f"{d['task']['right_accuracy']:.2%}" if "task" in d else "—")
+             lambda d: f"{d['ppl']['relative_ppl_increase']:+.3%}" if "ppl" in d else "—")
+    row_vals("Task accuracy (pooled)", ref_acc_label,
+             lambda d: f"{_pooled_task(d)[1]:.2%}" if _pooled_task(d) is not None else "—")
     row_vals("Accuracy delta (pp)", "Reference",
-             lambda d: f"{d['task']['delta_pp']:+.2f} pp" if "task" in d else "—")
+             lambda d: f"{_pooled_task(d)[2]:+.2f} pp" if _pooled_task(d) is not None else "—")
     row_vals("First divergence", "Reference",
-             lambda d: (d["trace"].get("first_divergence") or "none") if "trace" in d else "—")
+             lambda d: ((d.get("tensors") or d.get("ppl") or {}).get("first_divergence") or "none")
+             if ("tensors" in d or "ppl" in d) else "—")
     return lines
 
 
